@@ -439,6 +439,13 @@ docker compose run --rm --build app uv run funnel run-funnel
 - **`check-replies` holds no transaction across Gmail or the model** (`replies/scan.py`, since
   2026-10-19). It used to run in one session for the whole scan: minutes of open connection,
   and a crash near the end lost every write of the run and re-billed every classification.
+- **`ingest` holds no transaction across a source either** (`funnel/ingest.py`, since
+  2026-12-03). It used to fetch every source inside one session, and the ATS adapters opened a
+  second one of their own around ~60 probe requests a provider. Now each source is fetched with
+  nothing open, stored in its own transaction (source row `FOR KEY SHARE`, so one the human
+  disabled meanwhile stores nothing; postings `ON CONFLICT (content_hash) DO NOTHING`), and only
+  then hooked. **SQLAlchemy's `with_for_update(key_share=True)` is `FOR NO KEY UPDATE`**, which
+  blocks every UPDATE of the row; KEY SHARE needs `read=True` as well, and a test pins it.
 - **`check-replies` reads oldest first, and learns threads from incoming mail.** Pass 1 finds
   a Sent message for almost nothing (1 of 36 applications had a thread) because most
   applications go through a web form. So a conclusive match writes `message.thread_id` back

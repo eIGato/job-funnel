@@ -7,11 +7,20 @@ adapter through the registry and never branches on a specific source.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 if TYPE_CHECKING:
-    from funnel.models import Source
     from funnel.schemas import NormalizedJob
+
+
+class SourceLike(Protocol):
+    """What building an adapter needs of a source: a `Source` row, or `ingest.SourceRef`."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def config(self) -> dict[str, Any]: ...
 
 
 class BaseAdapter(ABC):
@@ -58,8 +67,8 @@ def register(cls: type[BaseAdapter]) -> type[BaseAdapter]:
     return cls
 
 
-def get_adapter(source: Source) -> BaseAdapter:
-    """Build the adapter for a Source row."""
+def get_adapter(source: SourceLike) -> BaseAdapter:
+    """Build the adapter for a source."""
     try:
         cls = _REGISTRY[source.name]
     except KeyError:
@@ -72,4 +81,4 @@ def registry() -> dict[str, type[BaseAdapter]]:
     return dict(_REGISTRY)
 
 
-__all__ = ["BaseAdapter", "get_adapter", "register", "registry"]
+__all__ = ["BaseAdapter", "SourceLike", "get_adapter", "register", "registry"]

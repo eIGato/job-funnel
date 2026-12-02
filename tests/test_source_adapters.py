@@ -197,7 +197,7 @@ def test_arbeitnow_walks_pages_and_variants(monkeypatch: pytest.MonkeyPatch) -> 
 
     Germany is the relocation destination actually open to the human and this is the feed that
     carries it, so the adapter is configured to see more of it: `pages` deep, once per entry in
-    `variants`. Overlap between variants is fine — `_persist` dedups on content_hash.
+    `variants`. Overlap between variants is fine — `ingest.store_postings` dedups on content_hash.
     """
     import funnel.adapters.arbeitnow as mod
 

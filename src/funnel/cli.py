@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 
     from funnel.models import Application, Reply
     from funnel.replies.inbox import IncomingMessage
-    from funnel.schemas import NormalizedJob
 
 app = typer.Typer(
     name="funnel",
@@ -210,90 +209,40 @@ def _reply_row(message: IncomingMessage, application: Application | None) -> Rep
     )
 
 
-def _persist(session: Session, source: Source, fetched: list[NormalizedJob]) -> int:
-    """Store postings, skipping ones already known. Deduplicated on content_hash."""
-    if not fetched:
-        return 0
-    hashes = {item: item.content_hash_for(source.id) for item in fetched}
-    known = set(
-        session.scalars(
-            select(Job.content_hash).where(Job.content_hash.in_(list(hashes.values())))
-        ).all()
-    )
-    new = 0
-    for item in fetched:
-        content_hash = hashes[item]
-        if content_hash in known:
-            continue
-        known.add(content_hash)  # a source can repeat a posting within one batch
-        session.add(
-            Job(
-                source_id=source.id,
-                external_id=item.external_id,
-                url=str(item.url),
-                company=item.company,
-                title=item.title,
-                description=item.description,
-                location=item.location,
-                is_remote=item.is_remote,
-                posted_at=item.posted_at,
-                # None here means "adapter doesn't know" — the before_insert hook then
-                # derives it from the URL. Passing it through is what lets a source that
-                # does know (Telegram) override that guess.
-                apply_channel=item.apply_channel,
-                content_hash=content_hash,
-            )
-        )
-        new += 1
-    return new
-
-
 @app.command()
 def ingest() -> None:
     """Collect postings from every enabled source. Re-running creates no duplicates."""
-    total = 0
-    used: list[tuple[str, adapters.BaseAdapter]] = []
+    from funnel.ingest import run_ingest
 
-    with session_scope() as session:
-        sources = session.scalars(select(Source).where(Source.enabled.is_(True))).all()
-        if not sources:
-            typer.secho("No enabled sources. Add them in the admin.", fg=typer.colors.YELLOW)
-            raise typer.Exit(0)
+    outcomes = run_ingest()
+    if not outcomes:
+        typer.secho("No enabled sources. Add them in the admin.", fg=typer.colors.YELLOW)
+        raise typer.Exit(0)
 
-        for source in sources:
-            try:
-                adapter = adapters.get_adapter(source)
-                fetched = asyncio.run(adapter.fetch())
-            except NotImplementedError as exc:
-                typer.secho(f"  {source.name}: not implemented ({exc})", fg=typer.colors.YELLOW)
-                continue
-            except Exception as exc:  # one broken source must not sink the whole run
-                # The type as well as the text: an httpx timeout stringifies to "", and
-                # "teletype: ERROR" on five runs running said nothing about why.
+    for o in outcomes:
+        match o.status:
+            case "not_implemented":
+                typer.secho(f"  {o.name}: not implemented ({o.error})", fg=typer.colors.YELLOW)
+            case "failed":
+                typer.secho(f"  {o.name}: ERROR {o.error}", fg=typer.colors.RED)
+            case "store_failed":
                 typer.secho(
-                    f"  {source.name}: ERROR {type(exc).__name__}: {exc}", fg=typer.colors.RED
+                    f"  {o.name}: fetched {o.fetched}, store ERROR {o.error}", fg=typer.colors.RED
                 )
-                continue
+            case "gone":
+                typer.secho(
+                    f"  {o.name}: fetched {o.fetched}, but the source was disabled or deleted "
+                    "during the run; nothing stored",
+                    fg=typer.colors.YELLOW,
+                )
+            case "stored":
+                typer.echo(f"  {o.name}: fetched {o.fetched}, new {o.new}")
+        if o.note_failed:
+            typer.secho(f"  {o.name}: post-commit ERROR {o.note}", fg=typer.colors.RED)
+        elif o.note:
+            typer.echo(f"  {o.name}: {o.note}")
 
-            new = _persist(session, source, fetched)
-            total += new
-            used.append((source.name, adapter))
-            typer.echo(f"  {source.name}: fetched {len(fetched)}, new {new}")
-
-    # Outside the transaction, and only because it committed: this is where an adapter is
-    # allowed a side effect on its source that a rollback could not take back — Gmail's
-    # trashes the alerts it parsed (BaseAdapter.on_committed). A source that failed above
-    # never reached `used`, so nothing is cleaned up on its behalf.
-    for name, adapter in used:
-        try:
-            note = asyncio.run(adapter.on_committed())
-        except Exception as exc:  # housekeeping must not fail a run whose postings are saved
-            typer.secho(f"  {name}: post-commit ERROR {exc}", fg=typer.colors.RED)
-            continue
-        if note:
-            typer.echo(f"  {name}: {note}")
-
-    typer.secho(f"ingest: +{total} postings", fg=typer.colors.GREEN)
+    typer.secho(f"ingest: +{sum(o.new for o in outcomes)} postings", fg=typer.colors.GREEN)
 
 
 @app.command()

@@ -20,8 +20,8 @@ while what to do with a posting is not:
 
 Requests are spaced by `_PAGE_DELAY`: the API answered 429 after roughly five rapid calls, and
 its own terms ask not to abuse it (invariant 9 — no aggressive crawling). Overlap between
-variants costs nothing; `_persist` dedups on content_hash, within a batch as well as against
-the table.
+variants costs nothing; `ingest.store_postings` dedups on content_hash, within a batch as well
+as against the table.
 """
 
 from __future__ import annotations
