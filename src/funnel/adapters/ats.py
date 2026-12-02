@@ -20,14 +20,16 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from sqlalchemy import select
+from sqlalchemy import and_, select, update
+from sqlalchemy.dialects.postgresql import insert
 
 from funnel.adapters.base import BaseAdapter, register
 from funnel.adapters.util import clip, from_iso, get_json, strip_html
-from funnel.db import session_scope
+from funnel.db import session_scope, snapshot_scope
 from funnel.models import AtsBoard, AtsProvider, Job
 from funnel.schemas import NormalizedJob
 
@@ -223,15 +225,21 @@ def _record_slugs(session: Session, provider: AtsProvider) -> int:
         select(Job.url, Job.description).order_by(Job.id.desc()).limit(_SCAN_LIMIT)
     ).all()
     known = set(session.scalars(select(AtsBoard.slug).where(AtsBoard.provider == provider)).all())
-    added = 0
+    found: dict[str, str] = {}
     for url, description in rows:
         for slug in discover_slugs(provider, f"{url}\n{description}"):
-            if slug in known:
-                continue
-            known.add(slug)
-            session.add(AtsBoard(provider=provider, slug=slug, discovered_from=url))
-            added += 1
-    return added
+            if slug not in known:
+                found.setdefault(slug, url)
+    if not found:
+        return 0
+    # ON CONFLICT: a run alongside this one scans the same postings and finds the same slugs.
+    inserted = session.scalars(
+        insert(AtsBoard)
+        .values([{"provider": provider, "slug": s, "discovered_from": u} for s, u in found.items()])
+        .on_conflict_do_nothing(constraint="uq_ats_boards_provider_slug")
+        .returning(AtsBoard.id)
+    )
+    return len(inserted.all())
 
 
 def probe_candidates(scan: int = _PROBE_SCAN) -> Select[tuple[str, str]]:
@@ -298,13 +306,53 @@ def _companies_worth_probing(
     return [(spellings[key], titles) for key, titles in grouped.items()]
 
 
+@dataclass(frozen=True)
+class _Plan:
+    """What a run decided to do, read in one snapshot before any request goes out."""
+
+    #: Every slug this provider already has a row for, misses included.
+    known: frozenset[str]
+    #: (company, its titles) to guess slugs for — `_companies_worth_probing`.
+    candidates: list[tuple[str, list[str]]]
+    #: (id, slug) of the boards to poll.
+    boards: list[tuple[int, str]]
+
+
+@dataclass
+class _Outcome:
+    """What the requests found, written back in one transaction by `_record_run`."""
+
+    #: (slug, probe marker) of boards a name probe confirmed. Already polled: their postings
+    #: are in the run, so they go in with a fresh `last_run_at` and are not fetched twice.
+    found: list[tuple[str, str]] = field(default_factory=list)
+    #: (miss slug, probe marker) of companies no guess confirmed.
+    missed: list[tuple[str, str]] = field(default_factory=list)
+    productive: list[int] = field(default_factory=list)
+    barren: list[int] = field(default_factory=list)
+
+
 class _AtsAdapter(BaseAdapter):
-    """Shared shape: record slugs, poll each enabled board, prune the barren ones."""
+    """Shared shape: record slugs, poll each enabled board, prune the barren ones.
+
+    **No transaction is open while a request is out.** A run is three steps: the database work
+    that needs no request (`_record_slugs`, then the plan, read in one snapshot); the requests
+    (name probes and board polls, up to ~60 a provider); and one transaction that writes back
+    what they found. The fetch used to hold a session from the first request to the last, which
+    is minutes of open connection — and the first IntegrityError rolled back every board polled
+    in it (8 runs from 2026-08-15, see `_probe_key`).
+
+    The write-back cannot be invalidated by what changed while the requests were out, because
+    every statement in it is self-contained: a new board goes in `ON CONFLICT DO NOTHING` (a
+    concurrent run, or the human, may have added the same slug), and a polled board is updated
+    by id with expressions over its own current row — `empty_runs + 1`, and `enabled` only ever
+    switched off, so a board the human disabled meanwhile stays disabled and a deleted one is a
+    no-op. Nothing read in the plan is written back as a value.
+    """
 
     provider: ClassVar[AtsProvider]
 
-    async def _probe_by_name(self, session: Session) -> int:
-        """Guess slugs from company names and register the boards that confirm.
+    async def _probe(self, plan: _Plan, outcome: _Outcome) -> list[NormalizedJob]:
+        """Guess slugs from company names; return the postings of the boards that confirm.
 
         The other half of discovery. `_record_slugs` only ever finds a board an aggregator
         linked to, and the aggregators that matter link to themselves: Adzuna's redirect lands
@@ -314,95 +362,134 @@ class _AtsAdapter(BaseAdapter):
         A miss is recorded as a disabled board so it is probed once and never again; that is
         what keeps this bounded as the table grows. `board_confirms` decides what counts as a
         hit, because a slug that merely resolves is not evidence of anything.
-
-        The markers are re-folded on the way in (`probe_marker`), so rows written before the
-        two probe keys agreed still answer for whichever spelling of the company turns up now.
         """
-        known = set(
-            session.scalars(select(AtsBoard.slug).where(AtsBoard.provider == self.provider)).all()
-        )
-        probed = {
-            probe_marker(marker.removeprefix(_BY_NAME))
-            for marker in session.scalars(
-                select(AtsBoard.discovered_from).where(
-                    AtsBoard.provider == self.provider,
-                    AtsBoard.discovered_from.like(f"{_BY_NAME}%"),
-                )
-            ).all()
-            if marker
-        }
-        found = 0
-        for company, titles in _companies_worth_probing(session, _PROBE_COMPANIES, probed):
+        known = set(plan.known)
+        jobs: list[NormalizedJob] = []
+        for company, titles in plan.candidates:
             marker = probe_marker(company)
-            hit = None
+            hit = False
             for slug in slug_candidates(company):
                 if slug in known:
-                    hit = slug  # already watching it, nothing to record
+                    hit = True  # already watching it, nothing to record
                     break
                 try:
                     postings = await self.fetch_board(slug)
                 except Exception:
                     continue  # a 404 is the expected answer to a guess
                 if postings and board_confirms(company, slug, titles, postings):
-                    hit = slug
+                    hit = True
                     known.add(slug)
-                    session.add(AtsBoard(provider=self.provider, slug=slug, discovered_from=marker))
-                    found += 1
+                    outcome.found.append((slug, marker))
+                    jobs.extend(postings)
                     break
-            if hit is None:
+            if not hit:
                 # Remember the miss, not the guess: a disabled row keyed on the company so the
-                # next run does not spend the same requests to learn the same nothing.
-                #
-                # Guarded against `known` rather than trusted to be new. Consistent folding is
-                # what *should* make this unreachable, and a belt here is still worth its line:
-                # the cost of being wrong is not a duplicate row, it is an IntegrityError that
-                # rolls back the whole adapter's transaction — every board polled, every slug
-                # discovered, every posting fetched this run. That is what happened for 8 runs
-                # from 2026-08-15, and the log said only "duplicate key".
+                # next run does not spend the same requests to learn the same nothing. Checked
+                # against `known` so one run does not try to record the same miss twice; the
+                # insert's ON CONFLICT is what makes a collision with another run harmless.
                 miss = _miss_slug(company)
                 if miss not in known:
                     known.add(miss)
-                    session.add(
-                        AtsBoard(
-                            provider=self.provider,
-                            slug=miss,
-                            discovered_from=marker,
-                            enabled=False,
-                            empty_runs=_MAX_EMPTY_RUNS,
-                        )
-                    )
-            session.flush()
-        return found
+                    outcome.missed.append((miss, marker))
+        return jobs
 
-    async def fetch(self) -> list[NormalizedJob]:
+    def _plan(self) -> _Plan:
+        """Record the slugs seen in postings, then read the run's plan in one snapshot."""
         with session_scope() as session:
             _record_slugs(session, self.provider)
-            await self._probe_by_name(session)
-            boards = list(
+        with snapshot_scope() as session:
+            known = frozenset(
                 session.scalars(
-                    select(AtsBoard).where(
-                        AtsBoard.provider == self.provider, AtsBoard.enabled.is_(True)
-                    )
+                    select(AtsBoard.slug).where(AtsBoard.provider == self.provider)
                 ).all()
             )
+            # Re-folded on the way in (`probe_marker`), so rows written before the two probe
+            # keys agreed still answer for whichever spelling of the company turns up now.
+            probed = {
+                probe_marker(marker.removeprefix(_BY_NAME))
+                for marker in session.scalars(
+                    select(AtsBoard.discovered_from).where(
+                        AtsBoard.provider == self.provider,
+                        AtsBoard.discovered_from.like(f"{_BY_NAME}%"),
+                    )
+                ).all()
+                if marker
+            }
+            candidates = _companies_worth_probing(session, _PROBE_COMPANIES, probed)
+            boards = [
+                (board_id, slug)
+                for board_id, slug in session.execute(
+                    select(AtsBoard.id, AtsBoard.slug)
+                    .where(AtsBoard.provider == self.provider, AtsBoard.enabled.is_(True))
+                    .order_by(AtsBoard.id)
+                ).all()
+            ]
+        return _Plan(known=known, candidates=candidates, boards=boards)
 
-            jobs: list[NormalizedJob] = []
-            for board in boards:
-                board.last_run_at = datetime.now(tz=UTC)
-                try:
-                    postings = await self.fetch_board(board.slug)
-                except Exception:
-                    # A dead or renamed slug is the expected failure here, not an incident.
-                    # Treat it as a barren run and let the pruning counter deal with it.
-                    postings = []
-                if postings:
-                    board.empty_runs = 0
-                    jobs.extend(postings)
-                else:
-                    board.empty_runs += 1
-                    if board.empty_runs >= _MAX_EMPTY_RUNS:
-                        board.enabled = False
-            return jobs
+    def _record_run(self, outcome: _Outcome) -> None:
+        """Write back what the requests found, in one transaction (see the class docstring)."""
+        now = datetime.now(tz=UTC)
+        new_boards = [
+            {
+                "provider": self.provider,
+                "slug": slug,
+                "discovered_from": marker,
+                "enabled": True,
+                "empty_runs": 0,
+                "last_run_at": now,
+            }
+            for slug, marker in outcome.found
+        ] + [
+            {
+                "provider": self.provider,
+                "slug": slug,
+                "discovered_from": marker,
+                "enabled": False,
+                "empty_runs": _MAX_EMPTY_RUNS,
+                "last_run_at": None,
+            }
+            for slug, marker in outcome.missed
+        ]
+        with session_scope() as session:
+            if new_boards:
+                session.execute(
+                    insert(AtsBoard)
+                    .values(new_boards)
+                    .on_conflict_do_nothing(constraint="uq_ats_boards_provider_slug")
+                )
+            if outcome.productive:
+                session.execute(
+                    update(AtsBoard)
+                    .where(AtsBoard.id.in_(outcome.productive))
+                    .values(empty_runs=0, last_run_at=now)
+                )
+            if outcome.barren:
+                session.execute(
+                    update(AtsBoard)
+                    .where(AtsBoard.id.in_(outcome.barren))
+                    .values(
+                        empty_runs=AtsBoard.empty_runs + 1,
+                        # SET reads the old row, so this is the count being written.
+                        enabled=and_(AtsBoard.enabled, AtsBoard.empty_runs + 1 < _MAX_EMPTY_RUNS),
+                        last_run_at=now,
+                    )
+                )
+
+    async def fetch(self) -> list[NormalizedJob]:
+        plan = self._plan()
+        outcome = _Outcome()
+        jobs = await self._probe(plan, outcome)
+        for board_id, slug in plan.boards:
+            try:
+                postings = await self.fetch_board(slug)
+            except Exception:
+                # A dead or renamed slug is the expected failure here, not an incident.
+                # Treat it as a barren run and let the pruning counter deal with it.
+                postings = []
+            (outcome.productive if postings else outcome.barren).append(board_id)
+            jobs.extend(postings)
+        self._record_run(outcome)
+        return jobs
 
     async def fetch_board(self, slug: str) -> list[NormalizedJob]:
         raise NotImplementedError

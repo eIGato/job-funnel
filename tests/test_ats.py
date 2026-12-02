@@ -324,3 +324,77 @@ def test_a_miss_key_is_stable_across_runs() -> None:
     from funnel.adapters.ats import _miss_slug
 
     assert _miss_slug("Реактив") == _miss_slug(" реактив ")
+
+
+class _FakeAts:
+    """An ATS adapter with the database halves replaced: what is pinned is the request phase."""
+
+    @staticmethod
+    def build(boards: dict[str, list[NormalizedJob]], plan: object) -> object:
+        from funnel.adapters.ats import GreenhouseAdapter
+
+        class _Adapter(GreenhouseAdapter):
+            fetched: list[str]
+            recorded: object
+
+            def _plan(self):  # type: ignore[no-untyped-def]
+                return plan
+
+            def _record_run(self, outcome):  # type: ignore[no-untyped-def]
+                self.recorded = outcome
+
+            async def fetch_board(self, slug: str) -> list[NormalizedJob]:
+                self.fetched.append(slug)
+                if slug not in boards:
+                    raise LookupError("404")
+                return boards[slug]
+
+        adapter = _Adapter({})
+        adapter.fetched = []
+        return adapter
+
+
+def _posting(company: str, title: str) -> NormalizedJob:
+    return NormalizedJob(
+        url=f"https://boards.greenhouse.io/x/jobs/{abs(hash(title))}",  # type: ignore[arg-type]
+        company=company,
+        title=title,
+    )
+
+
+def test_one_run_probes_polls_and_writes_back_once() -> None:
+    """Probe hits are polled once, not twice; misses and barren boards go into one write-back."""
+    import asyncio
+
+    from funnel.adapters.ats import _miss_slug, _Plan, probe_marker
+
+    plan = _Plan(
+        known=frozenset({"oldco", "deadco"}),
+        candidates=[("Acme", ["Backend Engineer"]), ("Nobody Inc", ["Engineer"])],
+        boards=[(1, "oldco"), (2, "deadco")],
+    )
+    acme = [_posting("Acme", "Backend Engineer")]
+    adapter = _FakeAts.build({"acme": acme, "oldco": [_posting("OldCo", "SRE")]}, plan)
+
+    jobs = asyncio.run(adapter.fetch())  # type: ignore[attr-defined]
+
+    assert adapter.fetched.count("acme") == 1  # type: ignore[attr-defined]
+    assert {j.company for j in jobs} == {"Acme", "OldCo"}
+    out = adapter.recorded  # type: ignore[attr-defined]
+    assert out.found == [("acme", probe_marker("Acme"))]
+    assert out.missed == [(_miss_slug("Nobody Inc"), probe_marker("Nobody Inc"))]
+    assert (out.productive, out.barren) == ([1], [2])
+
+
+def test_a_known_slug_is_not_probed_and_not_recorded_again() -> None:
+    import asyncio
+
+    from funnel.adapters.ats import _Plan
+
+    plan = _Plan(known=frozenset({"acme"}), candidates=[("Acme", ["X"])], boards=[])
+    adapter = _FakeAts.build({}, plan)
+
+    asyncio.run(adapter.fetch())  # type: ignore[attr-defined]
+
+    assert adapter.fetched == []  # type: ignore[attr-defined]
+    assert (adapter.recorded.found, adapter.recorded.missed) == ([], [])  # type: ignore[attr-defined]
