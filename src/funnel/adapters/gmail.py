@@ -599,6 +599,8 @@ _WF_HEAD = re.compile(
 _WF_HEAD_NO_SIZE = re.compile(r"(?P<title>\S.*?)\s\s+(?P<company>\S.*?)\s\s+(?P<meta>.*)")
 #: Where the "salary | location | exp" run ends and Wellfound's own editorializing begins.
 _WF_BADGES = re.compile(r"\bActively Hiring\b|\bOur take\b|\bLearn more\b")
+#: A paragraph that opens on a badge is the tail of the card above it, not a card of its own.
+_WF_CARD_TAIL = re.compile(r"(?:Actively Hiring|Our take|Learn more)\b")
 #: URLs are angle-bracketed in a text/plain alert; they sit inside the card and must come out
 #: before the head is read, or the company link would be parsed as the title.
 _WF_ANGLE_URL = re.compile(r"<https?://[^>]*>")
@@ -644,6 +646,11 @@ def _wellfound_card(para: str) -> NormalizedJob | None:
     if job_match is None:
         return None
     card = _WF_ANGLE_URL.sub(" ", para).strip()
+    if _WF_CARD_TAIL.match(card):
+        # A card's tail on its own: there is no title or company in it to read, and the
+        # headcount-less head below would take "Our take" for the title and the blurb for the
+        # company. `_wellfound_cards` keeps this from happening; this keeps it from being quiet.
+        return None
     head = _WF_HEAD.search(card) or _WF_HEAD_NO_SIZE.match(card)
     if head is None:
         return None
@@ -739,10 +746,30 @@ def _parse_wellfound(alert: _Alert) -> list[NormalizedJob]:
     """
     current = [
         job
-        for para in _wellfound_paragraphs(alert.text)
-        if (job := _wellfound_card(para)) is not None
+        for card in _wellfound_cards(_wellfound_paragraphs(alert.text))
+        if (job := _wellfound_card(card)) is not None
     ]
     return current or _wellfound_legacy(_paragraphs(alert.text))
+
+
+def _wellfound_cards(paragraphs: list[str]) -> list[str]:
+    """Paragraphs regrouped into cards: a paragraph that opens on a badge joins the one above.
+
+    A digest sends each card as one paragraph, but the single-posting alert ("New job: X at Y",
+    measured 2026-11-08) puts a blank line between the head and the "Our take ... Learn more"
+    tail — so the link, which is in the tail, and the title and company, which are in the head,
+    landed in different paragraphs. The tail was then read as a card of its own, "Our take" as
+    the title and the blurb as the company, and the blurb was over the 255-character column:
+    one `ValidationError` that failed the whole `gmail-alerts` source on every run from
+    2026-11-23 until 12-02, every board's alerts with it.
+    """
+    cards: list[str] = []
+    for para in paragraphs:
+        if cards and _WF_CARD_TAIL.match(_WF_ANGLE_URL.sub(" ", para).lstrip()):
+            cards[-1] += "  " + para
+        else:
+            cards.append(para)
+    return cards
 
 
 #: Each Glassdoor posting is one <a> wrapping the whole card; the id rides in the href.
@@ -1017,8 +1044,13 @@ def _sender_and_bodies(msg: EmailMessage) -> tuple[str, str, str]:
 _WINDOW = re.compile(r"\b(?:newer|older)_than:\S+\s*")
 
 
-def alert_backlog(config: dict[str, Any]) -> Iterator[tuple[str, list[NormalizedJob]]]:
+def alert_backlog(
+    config: dict[str, Any],
+) -> Iterator[tuple[str, list[NormalizedJob], str | None]]:
     """Every alert still in the inbox, of any age, with what the parsers make of it.
+
+    The third field is why the parse failed, or None: a message the parser crashed on yields
+    no postings, so it is kept like one that parsed into nothing, but it is counted apart.
 
     The source's own `query` with its time window removed — which senders are alerts is the
     source's decision, and this must not grow a second list of them. For `funnel tidy-mailbox`,
@@ -1033,10 +1065,27 @@ def alert_backlog(config: dict[str, Any]) -> Iterator[tuple[str, list[Normalized
         listed = execute(messages.list(userId="me", q=query, maxResults=500, pageToken=page))
         for meta in listed.get("messages", []):
             raw = execute(messages.get(userId="me", id=meta["id"], format="raw"))
-            yield str(meta["id"]), parse_raw_email(base64.urlsafe_b64decode(raw["raw"]))
+            jobs, failure = parse_isolated(raw["raw"])
+            yield str(meta["id"]), jobs, failure
         page = listed.get("nextPageToken")
         if not page:
             return
+
+
+def parse_isolated(raw_b64: str) -> tuple[list[NormalizedJob], str | None]:
+    """Parse one Gmail `format='raw'` payload, returning a crash as a reason instead of raising.
+
+    Parsing is pure code over a stranger's markup, so an exception here is a parser bug meeting
+    a template it has not seen, and it belongs to that one email. Raised, it failed the whole
+    source: one Wellfound alert took every board's alerts down with it for nine days (see
+    `_wellfound_cards`). A message that fails yields no postings, which is what keeps it in the
+    inbox for the next parser to be written against; the reason is what keeps it from being
+    quiet. Gmail errors are not caught here — they come from `execute`, not from this.
+    """
+    try:
+        return parse_raw_email(base64.urlsafe_b64decode(raw_b64)), None
+    except Exception as exc:  # see above: one email's bug, reported, not the source's
+        return [], f"{type(exc).__name__}: {clip(' '.join(str(exc).split()), 160)}"
 
 
 def parse_raw_email(raw: bytes) -> list[NormalizedJob]:
@@ -1080,6 +1129,10 @@ class GmailAlertsAdapter(BaseAdapter):
         #: is as likely to be a board that changed its markup as it is to be junk, and
         #: deleting it would throw away the one copy a new parser could be written against.
         self.parsed_message_ids: list[str] = []
+        #: (Gmail id, reason) for each message a parser crashed on. Those yield no postings and
+        #: stay in the inbox; this is what `on_committed` reports, trashing on or off, so a
+        #: parser bug shows up in the run's output instead of failing the source.
+        self.parse_failures: list[tuple[str, str]] = []
 
     async def fetch(self) -> list[NormalizedJob]:
         query = str(self.config.get("query", ""))
@@ -1090,9 +1143,12 @@ class GmailAlertsAdapter(BaseAdapter):
         listed = execute(messages.list(userId="me", q=query, maxResults=max_results))
         jobs: list[NormalizedJob] = []
         self.parsed_message_ids = []
+        self.parse_failures = []
         for meta in listed.get("messages", []):
             raw = execute(messages.get(userId="me", id=meta["id"], format="raw"))
-            parsed = parse_raw_email(base64.urlsafe_b64decode(raw["raw"]))
+            parsed, failure = parse_isolated(raw["raw"])
+            if failure is not None:
+                self.parse_failures.append((str(meta["id"]), failure))
             if parsed:
                 self.parsed_message_ids.append(str(meta["id"]))
             jobs.extend(parsed)
@@ -1136,14 +1192,15 @@ class GmailAlertsAdapter(BaseAdapter):
         """
         from funnel.config import get_settings
 
+        unparsed = self._failures_note()
         if not get_settings().gmail_trash_parsed_alerts:
-            return None
+            return unparsed
 
         messages = gmail_service().users().messages()
 
         discarded_ids = self._discard_ids(messages)
         if not self.parsed_message_ids and not discarded_ids:
-            return None
+            return unparsed
 
         trashed, failures = trash_messages(messages, [*self.parsed_message_ids, *discarded_ids])
         # Reported apart: "we read these" and "we will never read these" are different claims,
@@ -1152,4 +1209,13 @@ class GmailAlertsAdapter(BaseAdapter):
         if discarded_ids:
             summary += f", {len(discarded_ids)} discarded unread"
         self.parsed_message_ids = []
-        return summary + ")" + failures_note(failures)
+        summary += ")" + failures_note(failures)
+        return f"{summary}; {unparsed}" if unparsed else summary
+
+    def _failures_note(self) -> str | None:
+        """'N alerts failed to parse, kept: <id> (<reason>), ...' — once, then forgotten."""
+        failures, self.parse_failures = self.parse_failures, []
+        if not failures:
+            return None
+        listed = ", ".join(f"{message_id} ({reason})" for message_id, reason in failures)
+        return f"{len(failures)} alerts failed to parse, kept in the inbox: {listed}"

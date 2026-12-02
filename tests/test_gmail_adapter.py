@@ -264,6 +264,7 @@ def test_content_hashes_are_distinct_within_a_message() -> None:
         "wellfound",
         "wellfound_legacy",
         "wellfound_wrapped",
+        "wellfound_single",
         "glassdoor",
         "indeed",
         "landing.jobs",
@@ -767,7 +768,10 @@ def test_the_backlog_drops_the_window_and_reads_every_page(
 
     backlog = list(alert_backlog({"query": "newer_than:30d (from:hh.ru OR from:x.com)"}))
 
-    assert [(m, len(jobs)) for m, jobs in backlog] == [("alert-1", 2), ("junk-1", 0)]
+    assert [(m, len(jobs), failure) for m, jobs, failure in backlog] == [
+        ("alert-1", 2, None),
+        ("junk-1", 0, None),
+    ]
     query = "in:inbox (from:hh.ru OR from:x.com)"
     assert asked == [(query, None), (query, "p2")]
 
@@ -796,3 +800,85 @@ def test_wellfound_reads_a_title_that_wrapped_and_a_company_with_no_headcount() 
     assert jobs[0].is_remote is False
     assert jobs[1].is_remote is True  # said in the title, not in a location run
     assert [j.external_id for j in jobs] == ["4791870", "4819009", "4683445"]
+
+
+def test_wellfound_reads_a_single_posting_alert_whose_card_is_split_by_a_blank_line() -> None:
+    """The "New job: X at Y" alert puts the head and the "Our take" tail in two paragraphs.
+
+    The link is in the tail, so the tail was read as a card of its own — "Our take" as the
+    title, the blurb as the company — and the blurb overran the company column. That one
+    ValidationError failed the whole `gmail-alerts` source from 2026-11-23 until 12-02.
+    """
+    jobs = _jobs("wellfound_single")
+
+    assert [(j.title, j.company, j.location) for j in jobs] == [
+        ("Staff Backend Engineer", "Verdant Bio", "Menlo Park")
+    ]
+    assert jobs[0].is_remote is False
+    assert jobs[0].external_id == "5000001"
+    assert str(jobs[0].url) == "https://wellfound.com/jobs/5000001-staff-backend-engineer"
+
+
+_CRASHING_EMAIL = b"From: alerts@example.com\r\nSubject: crash\r\n\r\nbody\r\n"
+
+
+@pytest.fixture
+def crashing_alert(monkeypatch: pytest.MonkeyPatch, fake_gmail: _FakeMessages) -> None:
+    """A third message, on which the parser raises — a template no parser has seen yet."""
+    import funnel.adapters.gmail as gmail
+
+    real = gmail.parse_raw_email
+
+    def _parse(raw: bytes) -> list:  # type: ignore[type-arg]
+        if raw == _CRASHING_EMAIL:
+            raise ValueError("unexpected card")
+        return real(raw)
+
+    monkeypatch.setattr(gmail, "parse_raw_email", _parse)
+    fake_gmail._raws["crash-1"] = _CRASHING_EMAIL
+
+
+@pytest.mark.usefixtures("crashing_alert")
+def test_one_email_a_parser_crashes_on_does_not_fail_the_source(
+    monkeypatch: pytest.MonkeyPatch, fake_gmail: _FakeMessages
+) -> None:
+    """The other alerts are still read and Trashed; the crashed one is kept and named."""
+    _with_trashing(monkeypatch, enabled=True)
+    adapter = GmailAlertsAdapter({"query": "in:inbox"})
+
+    jobs = asyncio.run(adapter.fetch())
+
+    assert len(jobs) == 2  # the hh alert's postings
+    assert adapter.parsed_message_ids == ["alert-1"]
+    note = asyncio.run(adapter.on_committed())
+    assert fake_gmail.trashed == ["alert-1"], "a crashed alert is the next parser's input"
+    assert note is not None
+    assert "1 alerts failed to parse" in note and "crash-1 (ValueError: unexpected card)" in note
+
+
+@pytest.mark.usefixtures("crashing_alert")
+def test_a_parse_failure_is_reported_with_trashing_off(
+    monkeypatch: pytest.MonkeyPatch, fake_gmail: _FakeMessages
+) -> None:
+    _with_trashing(monkeypatch, enabled=False)
+    adapter = GmailAlertsAdapter({"query": "in:inbox"})
+    asyncio.run(adapter.fetch())
+
+    note = asyncio.run(adapter.on_committed())
+
+    assert note is not None and "crash-1" in note
+    assert fake_gmail.trashed == []
+    assert asyncio.run(adapter.on_committed()) is None  # reported once, not every call
+
+
+@pytest.mark.usefixtures("crashing_alert")
+def test_the_backlog_names_a_crash_instead_of_raising(fake_gmail: _FakeMessages) -> None:
+    from funnel.adapters.gmail import alert_backlog
+
+    backlog = {m: (len(jobs), failure) for m, jobs, failure in alert_backlog({"query": "x"})}
+
+    assert backlog == {
+        "alert-1": (2, None),
+        "junk-1": (0, None),
+        "crash-1": (0, "ValueError: unexpected card"),
+    }

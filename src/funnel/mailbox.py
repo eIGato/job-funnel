@@ -70,10 +70,12 @@ def clear_alert_backlog(*, apply: bool) -> list[str]:
 
     lines = []
     for source_id, name, config in sources:
-        parsed = [
-            (message_id, {job.content_hash_for(source_id) for job in jobs})
-            for message_id, jobs in alert_backlog(config)
-        ]
+        parsed: list[tuple[str, set[str]]] = []
+        crashed: list[str] = []
+        for message_id, jobs, failure in alert_backlog(config):
+            parsed.append((message_id, {job.content_hash_for(source_id) for job in jobs}))
+            if failure is not None:
+                crashed.append(f"{message_id} ({failure})")
         wanted = set().union(*(hashes for _, hashes in parsed))
         with snapshot_scope() as session:
             known = set(
@@ -81,11 +83,14 @@ def clear_alert_backlog(*, apply: bool) -> list[str]:
             )
         done = [message_id for message_id, hashes in parsed if hashes and hashes <= known]
         unknown = [hashes - known for _, hashes in parsed if hashes - known]
-        empty = sum(1 for _, hashes in parsed if not hashes)
+        empty = sum(1 for _, hashes in parsed if not hashes) - len(crashed)
         kept = (
             f"kept {len(unknown)} with {sum(map(len, unknown))} postings not in the table, "
             f"{empty} that parsed into nothing"
         )
+        if crashed:
+            # Apart from "parsed into nothing": a crash is a parser bug with a name on it.
+            kept += f", {len(crashed)} that failed to parse: {', '.join(crashed)}"
         if not apply:
             lines.append(f"{name}: would trash {len(done)} of {len(parsed)} alerts, {kept}")
             continue
