@@ -2,7 +2,7 @@
 
 Hermetic like the rest of the suite: the database half (`enabled_sources`, `store_postings`) is
 injected, so what is pinned here is the order of the steps and what each failure does to the
-ones after it. The SQL itself was checked against Postgres 18 by hand (see the commit).
+ones after it. The SQL itself is tested against Postgres in `tests/db/test_ingest_db.py`.
 """
 
 from __future__ import annotations

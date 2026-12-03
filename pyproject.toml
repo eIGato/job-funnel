@@ -99,9 +99,11 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-addopts = "-q --strict-markers"
+# `-m "not db"` keeps the default run (and the pre-push hook) hermetic; a later `-m db` on the
+# command line replaces it. See tests/db/conftest.py.
+addopts = '-q --strict-markers -m "not db"'
 markers = [
-    "integration: tests that need a live database or network",
+    "db: tests against a real Postgres in a throwaway container; run with `pytest -m db`",
 ]
 
 [dependency-groups]
@@ -110,5 +112,6 @@ dev = [
     "pytest>=9.1.1",
     "pytest-asyncio>=1.4.0",
     "ruff>=0.15.21",
+    "testcontainers[postgres]>=4.15.0",
     "types-wtforms>=3.2.1.20260518",
 ]

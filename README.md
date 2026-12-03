@@ -80,6 +80,15 @@ The suite is hermetic — no Postgres, no network, no model download — so the 
 gates takes about eight seconds. That is why the checks live here and not in a CI
 workflow. To push past a red gate deliberately: `git push --no-verify`.
 
+What a fake cannot show — lock modes, `ON CONFLICT` under concurrent writers, an update that
+reads its own row — is a second tier in `tests/db/`, against Postgres 18 in a throwaway
+container ([testcontainers](https://testcontainers.com/)). It is left out of the default run
+and the hook; run it after touching a transaction:
+
+```bash
+uv run pytest -m db     # needs Docker; ~10 seconds
+```
+
 ## How systemd drives it
 
 ```bash

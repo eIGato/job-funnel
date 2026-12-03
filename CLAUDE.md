@@ -145,6 +145,7 @@ uv run funnel admin                       # serve sqladmin (or uvicorn funnel.ad
 uv run ruff check . && uv run ruff format .
 uv run mypy src
 uv run pytest
+uv run pytest -m db                        # the Postgres tier (Docker), not in the hook
 
 # run all four before every push (once per clone; core.hooksPath is local config)
 git config core.hooksPath .githooks
@@ -605,6 +606,14 @@ docker compose run --rm --build app uv run funnel run-funnel
   gates finish in about eight seconds, well under what a runner spends on checkout and
   `uv sync` alone. Keep the suite hermetic and this stays true; the day a test needs a live
   service, revisit the choice rather than bolting a service container onto a hook.
+- **What a fake cannot show runs in a second tier, `pytest -m db`** (human, 2026-12-03).
+  `tests/db/` runs against Postgres 18 in a throwaway testcontainers container, migrated to head
+  by the project's own Alembic scripts: lock modes, `ON CONFLICT` under concurrent writers,
+  updates that read their own row. The marker is deselected by default, so the hook and a bare
+  `pytest` stay hermetic; run the tier by hand (Docker required, ~10 s) after touching a
+  transaction, a lock or a conflict clause. Its first run is why it exists — the race tests fail
+  on each of the three bugs `ingest`/ATS had or nearly shipped (FOR NO KEY UPDATE, a lost
+  `empty_runs` increment, read-then-insert).
 
 ---
 

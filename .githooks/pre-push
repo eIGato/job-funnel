@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Quality gates before anything leaves the machine: ruff, mypy, pytest.
 #
-# The whole suite runs in about eight seconds and touches neither Postgres nor
-# the network, so this is cheaper than a CI round trip. Enable it once per
-# clone with:
+# The default suite runs in about eight seconds and touches neither Postgres nor
+# the network, so this is cheaper than a CI round trip. The Postgres tier
+# (`uv run pytest -m db`, tests/db/) is deselected here and run by hand.
+# Enable the hook once per clone with:
 #
 #     git config core.hooksPath .githooks
 #
