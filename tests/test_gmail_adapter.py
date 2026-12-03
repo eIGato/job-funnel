@@ -163,6 +163,47 @@ def test_indeed_counts_the_card_in_from_both_ends_past_the_localized_middle() ->
     assert jobs[2].location is None
 
 
+def test_efinancialcareers_reads_the_plaintext_links_and_finds_the_title_by_its_slug() -> None:
+    # The HTML links are opaque `spmailtechnolo.com` redirects; the text/plain body carries the
+    # real posting URL. The work-mode line is a slot that is sometimes blank, so blank lines do
+    # not delimit a card and the title is found from the slug in the link instead.
+    jobs = _jobs("efinancialcareers")
+    assert len(jobs) == 4  # the fifth card repeats the first one's id
+    first = jobs[0]
+    assert first.title == "Senior Python Developer"
+    assert first.company == "Acme Capital"
+    assert first.location == "London, United Kingdom"
+    assert first.is_remote is False
+    # The per-recipient `stlt=` token and the UTM tags are cut off.
+    assert (
+        str(first.url)
+        == "https://www.efinancialcareers.co.uk/jobs-UK-London-Senior_Python_Developer.id25000001"
+    )
+    assert first.external_id == "25000001"
+    # A percent-encoded en dash in the slug, and the board's own word for a hidden employer.
+    assert jobs[1].title == "Backend Engineer \u2013 Market Data"
+    assert jobs[1].company == "Non-disclosed"
+    # The company also ends the slug and a dashed city sits in front of it: the title is still
+    # the title, and "Stoke-on-Trent" is not mistaken for part of the country/city prefix.
+    assert jobs[2].title == "Platform Engineer - Globex"
+    assert jobs[2].company == "Globex"
+    assert jobs[2].location == "Stoke-on-Trent, United Kingdom"
+    # Under a second section header, on another country host, with the work mode "Remote".
+    assert jobs[3].title == "C# Developer | Hedge Fund"
+    assert jobs[3].location == "Frankfurt, Germany"
+    assert jobs[3].is_remote is True
+    assert str(jobs[3].url).startswith("https://www.efinancialcareers.com/")
+
+
+def test_efinancialcareers_drops_a_card_whose_title_does_not_match_its_slug() -> None:
+    text = (
+        "Recommended jobs based on your activity\n\n"
+        "Senior Python Developer\nAcme Capital\nLondon, United Kingdom\n\nCompetitive\n\n"
+        "\t\tApply now: https://www.efinancialcareers.co.uk/jobs-UK-London-Data_Engineer.id1\n"
+    )
+    assert parse_message("emails@efinancialcareers.com", "", text) == []
+
+
 def test_landing_jobs_decodes_the_click_redirect_and_splits_title_from_company() -> None:
     # Every href is an opaque per-recipient `ahoy` redirect; the posting path only exists in
     # its `url` param. One posting matching two subscriptions is listed twice and must not
@@ -270,6 +311,7 @@ def test_content_hashes_are_distinct_within_a_message() -> None:
         "landing.jobs",
         "justjoin",
         "pracuj",
+        "efinancialcareers",
     ):
         jobs = _jobs(name)
         hashes = [j.content_hash_for(1) for j in jobs]

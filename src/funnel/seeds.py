@@ -92,7 +92,8 @@ DEFAULT_SOURCES: list[SourceConfig] = [
     SourceConfig(name="smartrecruiters", kind=SourceKind.API, config={}),
     # The token is already in place (`funnel auth-gmail`); the query spans every board that
     # emails alerts. Parsers exist for hh, Habr, LinkedIn, Wellfound, Glassdoor, Indeed,
-    # Landing.Jobs, justjoin.it and pracuj.pl; add senders here as more boards come online.
+    # Landing.Jobs, justjoin.it, pracuj.pl and eFinancialCareers; add senders here as more
+    # boards come online.
     # Left disabled by default — enable in the admin once a real alert has landed in the
     # mailbox, so a first run has something to read.
     #
@@ -141,7 +142,7 @@ DEFAULT_SOURCES: list[SourceConfig] = [
                 "OR from:jobalert.indeed.com OR from:landing.jobs "
                 "OR from:jobs@hello.justjoin.it "
                 'OR (from:no-reply@justjoin.it -subject:"You applied for") '
-                "OR from:rekomendacje@wysylka.pracuj.pl)"
+                "OR from:rekomendacje@wysylka.pracuj.pl OR from:emails@efinancialcareers.com)"
             ),
             # Mail this funnel has decided it will never read, Trashed unread. Every entry is a
             # measured "we already have this by another route", never "this looked like spam":

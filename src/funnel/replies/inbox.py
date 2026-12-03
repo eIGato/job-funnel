@@ -140,7 +140,8 @@ def fetch_recent(service: Any, *, days: int, max_results: int = 100) -> list[Inc
         "-from:wellfound.com -from:glassdoor.com "
         "-from:jobalert.indeed.com -from:match.indeed.com "
         "-from:landing.jobs -from:jobs@hello.justjoin.it "
-        "-from:rekomendacje@wysylka.pracuj.pl -from:gmate@getmatch.ru"
+        "-from:rekomendacje@wysylka.pracuj.pl -from:gmate@getmatch.ru "
+        "-from:emails@efinancialcareers.com"
     )
     return [parse_message(payload) for payload in _iter_messages(service, query, max_results)]
 

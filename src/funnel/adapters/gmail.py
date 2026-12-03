@@ -10,19 +10,20 @@ never learns which boards these are — that lives here, behind the `gmail-alert
 
 The parsers are deliberately structural, not textual: they key on the job-posting links
 (hh `/vacancy/<id>`, habr `/vacancies/<id>`, LinkedIn `/jobs/view/<id>`, Glassdoor's
-`jobListingId`, Indeed's `jk`, justjoin's `/job-offer/<slug>`, pracuj's `,oferta,<id>`) and the
-card body around them, never on a subject line or a greeting. A board's wording changes between
+`jobListingId`, Indeed's `jk`, justjoin's `/job-offer/<slug>`, pracuj's `,oferta,<id>`,
+eFinancialCareers' `.id<digits>`) and the card body around them, never on a subject line or a greeting. A board's wording changes between
 the first "your alert has been created" email and the later "new jobs" ones; the link shapes and
 the per-card labels do not. Indeed pushes this further: its cards are read by counting in from
 both ends, because the middle lines are localized to whichever country site sent the alert;
 justjoin needs the same treatment for the same reason, since it mails the identical card layout
 in English from one address and in Polish from another.
 
-Most boards are parsed from the `text/html` part. Wellfound and Indeed are the exceptions and
-read `text/plain`: Wellfound's HTML wraps every posting link in an opaque
+Most boards are parsed from the `text/html` part. Wellfound, Indeed and eFinancialCareers are
+the exceptions and read `text/plain`: Wellfound's HTML wraps every posting link in an opaque
 `links.wellfound.com/s/c/...` tracking redirect that carries no job id, while the plain-text
-alternative keeps the real `wellfound.com/jobs?job_listing_slug=<id>` URLs; Indeed's plain-text
-cards carry a snippet the HTML buries in table chrome. So a parser is handed both bodies
+alternative keeps the real `wellfound.com/jobs?job_listing_slug=<id>` URLs; eFinancialCareers
+is the same case (`post.spmailtechnolo.com/f/a/...` in the HTML, the posting URL in the text);
+Indeed's plain-text cards carry a snippet the HTML buries in table chrome. So a parser is handed both bodies
 (`_Alert`) and reads whichever one carries a stable id.
 
 Several boards (Habr, Landing.Jobs) hide the posting URL behind a per-recipient click
@@ -72,7 +73,7 @@ from email import message_from_bytes, policy
 from email.message import EmailMessage
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any, NamedTuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from funnel.adapters.base import BaseAdapter, register
 from funnel.adapters.util import clip, looks_remote, strip_html
@@ -997,6 +998,86 @@ def _parse_pracuj(alert: _Alert) -> list[NormalizedJob]:
     return jobs
 
 
+#: An eFinancialCareers posting link in the text/plain body: a per-country host, a path whose
+#: slug is the job title, and `.id<digits>`. Group 1 is the canonical URL (the query after it is
+#: a per-recipient `stlt=` token and UTM tags), group 2 the slug, group 3 the id.
+_EFC_APPLY = re.compile(
+    r"Apply now:\s*(https?://(?:www\.)?efinancialcareers\.[a-z.]+/jobs-([^\s?#]+)\.id(\d+))"
+)
+#: The work-mode line eFinancialCareers puts under the location ("Hybrid", "In-Office"), when
+#: the employer gave one. The other values it uses are not on record; "remote" is read the same
+#: way the other boards' chips are.
+_EFC_REMOTE = re.compile(r"remote", re.IGNORECASE)
+
+
+def _fold(text: str) -> str:
+    """Letters and digits only, casefolded: a title and its URL slug compare equal this way."""
+    return "".join(ch for ch in text.casefold() if ch.isalnum())
+
+
+def _parse_efinancialcareers(alert: _Alert) -> list[NormalizedJob]:
+    """eFinancialCareers job mail, from the text/plain body — the HTML links are opaque redirects.
+
+    Every href in the HTML is a `post.spmailtechnolo.com/f/a/…` click redirect with no id in it
+    (the Reed/Totaljobs shape), but the plain-text alternative carries the real posting URL,
+    `efinancialcareers.<tld>/jobs-<Country>-<City>-<Title_Slug>.id<digits>`, after "Apply now:".
+
+    A card is title, company, location, an optional work-mode line, a pay line, then the link.
+    The work mode is not a line that is sometimes missing — it is a slot that is sometimes
+    blank, so the blank lines that would delimit a card move with it and cannot be trusted.
+    The card is located from the link instead: the slug is country, city and title with every
+    non-alphanumeric turned into `_` or `-` (percent-encoded where it is not ASCII), so the title
+    is the first line after the previous link whose letters and digits end the slug's, and the
+    company and location are the next two lines. Top-down, because the company can end the slug
+    too ("Backend Engineer - Wise" at Wise); a section header ("Jobs similar to your last job
+    interaction") above the title never does. The country and city are not cut off the slug by
+    their dashes, since a city can have its own ("Stoke-on-Trent"). A card whose title cannot be
+    found this way is dropped, not guessed at.
+
+    "Non-disclosed" is the board's own word for a hidden employer and is kept as the company:
+    the content hash carries the id, so two hidden employers stay two postings.
+    """
+    lines = [" ".join(line.split()) for line in alert.text.splitlines()]
+    jobs: list[NormalizedJob] = []
+    seen: set[str] = set()
+    start = 0
+    for index, line in enumerate(lines):
+        match = _EFC_APPLY.search(line)
+        if match is None:
+            continue
+        card, start = lines[start:index], index + 1
+        url, slug, external_id = match.groups()
+        slug_fold = _fold(unquote(slug))
+        head = next(
+            (
+                i
+                for i, text in enumerate(card)
+                if (fold := _fold(text)) and slug_fold.endswith(fold)
+            ),
+            None,
+        )
+        if head is None or external_id in seen:
+            continue
+        rest = [line for line in card[head + 1 :] if line]
+        if len(rest) < 2:
+            continue
+        seen.add(external_id)
+        title, company, location = card[head], rest[0], rest[1]
+        # Work mode and pay, whichever of them the card has: neither is a place or an employer.
+        work_mode = " ".join(rest[2:])
+        jobs.append(
+            NormalizedJob(
+                url=url,
+                company=company,
+                title=title,
+                location=location,
+                is_remote=bool(_EFC_REMOTE.search(f"{title} {location} {work_mode}")),
+                external_id=external_id,
+            )
+        )
+    return jobs
+
+
 #: Sender-domain substring -> parser. First match wins; unknown senders yield nothing.
 #:
 #: `wysylka.pracuj.pl`, not `pracuj.pl`: the receipts from `noreply@aplikacje.pracuj.pl` ("the
@@ -1015,6 +1096,7 @@ _PARSERS: tuple[tuple[str, Callable[[_Alert], list[NormalizedJob]]], ...] = (
     ("landing.jobs", _parse_landing_jobs),
     ("justjoin.it", _parse_justjoin),
     ("wysylka.pracuj.pl", _parse_pracuj),
+    ("efinancialcareers.com", _parse_efinancialcareers),
 )
 
 
