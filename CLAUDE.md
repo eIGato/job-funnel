@@ -532,6 +532,15 @@ docker compose run --rm --build app uv run funnel run-funnel
   column gets it, including columns added later, and the list view prints the zone abbreviation
   next to the time. An IANA zone name, never a fixed offset. `sent_at` is the only timestamp a
   human types — nothing in `src/` assigns it, which follows from invariant 2.
+- **An admin form never lists a table that ingest grows.** sqladmin fills a plain relationship
+  field with `SELECT *` of the whole target table, on every GET and POST of the form. For
+  `Application.job` that was all 112k postings with their embeddings and descriptions: 8 s and
+  +2.2 GB per open of the form the human uses to mark a letter sent. glibc kept the freed memory
+  in each worker thread's arena, so the long-running admin reached 4.4 GB, mostly in swap
+  (2026-12-15). Point at a posting through `form_ajax_refs` instead (one page of rows per search).
+  `tests/test_admin.py` scaffolds every form and fails if one reads `jobs`. The "Screen & draft"
+  button has a separate, bounded cost: it loads e5-large into the admin process, and the
+  ~1.6 GB stays resident even after `release_model()`.
 - **A posting description is untrusted text.** It is the only part of any prompt a stranger
   wrote, and it reaches three models (screen, drafter, critic). Every one of them must get it
   fenced through `drafting/prompting.posting_block`, with `UNTRUSTED_INPUT_RULE` in its

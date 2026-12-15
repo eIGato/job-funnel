@@ -6,11 +6,13 @@ conversion and not whichever machine runs them.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
+from sqlalchemy.orm import Session
 from wtforms import Form
 
 from funnel import admin as admin_module
@@ -117,3 +119,62 @@ def test_the_form_offers_a_now_button_in_the_admin_zone(monkeypatch: pytest.Monk
     assert 'data-role="datetimepicker"' in html
     assert "&#34;Europe/Podgorica&#34;" in html
     assert ">Now</button>" not in str(_Form().sent_at(readonly=True))
+
+
+class _RecordingSession:
+    """Stands in for the admin's sessionmaker: records every statement a form runs, returns nothing."""
+
+    class_ = Session  # sqladmin's sync/async switch reads this
+    statements: list[Any]
+
+    def __init__(self) -> None:
+        self.statements = []
+
+    def __call__(self, **_: Any) -> _RecordingSession:
+        return self
+
+    def __enter__(self) -> _RecordingSession:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def execute(self, statement: Any) -> Any:
+        self.statements.append(statement)
+        return type(
+            "R",
+            (),
+            {"scalars": lambda _: type("S", (), {"unique": lambda s: s, "all": lambda _: []})()},
+        )()
+
+
+def test_no_form_loads_the_postings_table_into_a_dropdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plain relationship field is filled with `SELECT * FROM <target>`, every row.
+
+    For `jobs` that is 112k rows with an embedding and a description each: the Application form
+    cost 8 s and +2.2 GB per open, and the admin grew to 4.4 GB over days (2026-12-15). A form
+    may point at a posting, but only through `form_ajax_refs`, which loads a page at a time.
+    """
+    for view in admin_module.admin.views:
+        recorder = _RecordingSession()
+        monkeypatch.setattr(view, "session_maker", recorder)
+        monkeypatch.setattr(view, "form", None)
+        asyncio.run(view.scaffold_form())
+        tables = {table.name for stmt in recorder.statements for table in stmt.get_final_froms()}
+        assert "jobs" not in tables, f"{type(view).__name__} loads every posting into its form"
+
+
+def test_the_posting_search_runs_and_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The search behind the Application form's posting field returns a page, not the table.
+
+    Also the regression that shipped with it: an `order_by` given as a bare clause made every
+    lookup a 500, because sqladmin tests it for truth.
+    """
+    view = next(v for v in admin_module.admin.views if type(v).__name__ == "ApplicationAdmin")
+    recorder = _RecordingSession()
+    monkeypatch.setattr(
+        view, "_run_query_sync", lambda stmt: recorder.statements.append(stmt) or []
+    )
+    asyncio.run(view._form_ajax_refs["job"].get_list("python"))
+    (statement,) = recorder.statements
+    assert statement._limit_clause is not None

@@ -455,6 +455,17 @@ class ApplicationAdmin(LocalTimeView, ModelView, model=Application):
     # only detach rows rather than delete them — but detaching silently is still the Phase 2
     # failure mode. check-replies owns this collection; keep it off the form.
     form_excluded_columns = [Application.created_at, Application.updated_at, Application.replies]
+    # The posting is picked by search, never from a full dropdown. sqladmin fills a plain
+    # relationship field with `select(Job)` — every row, every column, embedding and description
+    # included — on each GET and POST of this form, which is the one the human opens to mark a
+    # letter sent. At 112k postings that was ~600 MB off the wire, 8 s and +2.2 GB of RSS per
+    # page; glibc kept the freed memory in the worker thread's arena, every new pool thread grew
+    # an arena of its own, and the admin sat at 4.4 GB, most of it in swap (2026-12-15). Ajax
+    # loads at most `limit` rows per keystroke and one row for the current value.
+    form_ajax_refs: ClassVar[dict[str, dict[str, Any]]] = {
+        # A list, not a bare clause: sqladmin tests `if order_by:`, which a clause refuses.
+        "job": {"fields": ("company", "title"), "order_by": [Job.id.desc()]},
+    }
     page_size = 50
 
 
