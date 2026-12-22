@@ -169,16 +169,16 @@ def find_sent_thread(
 _NOT_INCOMING = frozenset({"SENT", "DRAFT", "TRASH"})
 
 
-def incoming_in_threads(service: Any, thread_ids: Iterable[str]) -> list[str]:
-    """Ids of the messages in these threads that somebody else wrote and are not in Trash yet.
+def incoming_in_threads(service: Any, thread_ids: Iterable[str]) -> dict[str, list[str]]:
+    """Per thread, the ids of messages somebody else wrote that are not in Trash yet.
 
     What `GMAIL_TRASH_REJECTIONS` clears once a conversation has ended in a no. The human's own
     letter is labelled `SENT` and stays where it is: it is the record of what went out, and the
     database only holds the draft it was made from. A thread that has vanished (deleted by
-    hand) is skipped, not an error.
+    hand) is skipped, not an error, and a thread with nothing left to clear has no entry.
     """
     threads = service.users().threads()
-    found: list[str] = []
+    found: dict[str, list[str]] = {}
     for thread_id in thread_ids:
         try:
             thread = execute(threads.get(userId="me", id=thread_id, format="minimal"))
@@ -188,5 +188,5 @@ def incoming_in_threads(service: Any, thread_ids: Iterable[str]) -> list[str]:
             raise
         for message in thread.get("messages", []):
             if not _NOT_INCOMING & set(message.get("labelIds", [])):
-                found.append(str(message["id"]))
+                found.setdefault(thread_id, []).append(str(message["id"]))
     return found

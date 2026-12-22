@@ -757,7 +757,10 @@ def test_the_human_s_own_letter_survives_its_rejection() -> None:
         }
     )
 
-    assert inbox.incoming_in_threads(service, ["t1", "t2"]) == ["t1-1", "t1-2", "t2-0"]
+    assert inbox.incoming_in_threads(service, ["t1", "t2"]) == {
+        "t1": ["t1-1", "t1-2"],
+        "t2": ["t2-0"],
+    }
 
 
 def test_a_thread_deleted_by_hand_is_not_an_error() -> None:
@@ -767,7 +770,46 @@ def test_a_thread_deleted_by_hand_is_not_an_error() -> None:
     gone = HttpError(Response({"status": "404"}), b'{"error": {"code": 404}}', uri="x")
     service = _service({"gone": gone, "t1": [["INBOX"]]})
 
-    assert inbox.incoming_in_threads(service, ["gone", "t1"]) == ["t1-0"]
+    assert inbox.incoming_in_threads(service, ["gone", "t1"]) == {"t1": ["t1-0"]}
+
+
+@pytest.mark.parametrize(
+    ("apply", "expected"),
+    [
+        (False, "would trash 3 messages in 2 threads (4 rejected threads checked)"),
+        (
+            True,
+            "trashed 2 of 3 messages in 2 threads (4 rejected threads checked), "
+            "1 failed (quota x1)",
+        ),
+    ],
+)
+def test_the_report_counts_threads_with_mail_apart_from_threads_checked(
+    monkeypatch: pytest.MonkeyPatch, apply: bool, expected: str
+) -> None:
+    """ "5 messages in 300 threads" counted the threads looked at, not the ones holding mail."""
+    from collections import Counter
+    from contextlib import nullcontext
+
+    from funnel import db, mailbox
+    from funnel.adapters import gmail
+    from funnel.replies import link
+
+    service = _service(
+        {
+            "t1": [["SENT"], ["INBOX"], ["INBOX"]],
+            "t2": [["INBOX"]],
+            "t3": [["SENT"], ["TRASH"]],
+            "t4": [["TRASH"]],
+        }
+    )
+    monkeypatch.setattr(type(service.users()), "messages", lambda _self: None, raising=False)
+    monkeypatch.setattr(db, "snapshot_scope", lambda: nullcontext(None))
+    monkeypatch.setattr(link, "rejection_threads", lambda *_: {"t1", "t2", "t3", "t4"})
+    monkeypatch.setattr(inbox, "build_service", lambda: service)
+    monkeypatch.setattr(gmail, "trash_messages", lambda *_: (2, Counter({"quota": 1})))
+
+    assert mailbox.clear_rejected_mail(None, apply=apply) == f"rejected mail: {expected}"
 
 
 # --------------------------------------------------------------------------------------

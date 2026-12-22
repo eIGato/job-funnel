@@ -21,6 +21,9 @@ def clear_rejected_mail(application_ids: set[int] | None, *, apply: bool) -> str
     play also owns, and that takes two statements that must agree); Gmail is only called
     once that read-only transaction is over. A status flipped back in the admin between the
     two is the one race left, and it costs a message recoverable from Trash for 30 days.
+
+    The line counts the threads that still hold such mail apart from the threads checked:
+    nothing records that a thread was cleared, so every one is looked at again on each sweep.
     """
     from funnel.adapters.gmail import failures_note, trash_messages
     from funnel.db import snapshot_scope
@@ -32,13 +35,13 @@ def clear_rejected_mail(application_ids: set[int] | None, *, apply: bool) -> str
     if not threads:
         return "rejected mail: nothing to clear"
     service = build_service()
-    ids = incoming_in_threads(service, threads)
+    incoming = incoming_in_threads(service, threads)
+    ids = [message_id for message_ids in incoming.values() for message_id in message_ids]
+    where = f"messages in {len(incoming)} threads ({len(threads)} rejected threads checked)"
     if not apply:
-        return f"rejected mail: would trash {len(ids)} messages in {len(threads)} threads"
+        return f"rejected mail: would trash {len(ids)} {where}"
     trashed, failures = trash_messages(service.users().messages(), ids)
-    return f"rejected mail: trashed {trashed} messages in {len(threads)} threads" + failures_note(
-        failures
-    )
+    return f"rejected mail: trashed {trashed} of {len(ids)} {where}" + failures_note(failures)
 
 
 def clear_alert_backlog(*, apply: bool) -> list[str]:
